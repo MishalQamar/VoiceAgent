@@ -1,0 +1,11 @@
+# Local environment variables
+backend/.env
+frontend/.env
+
+# Local development environments and editor settings
+backend/.venv/
+.vscode/
+
+# Python cache files
+__pycache__/
+*.py[cod]
