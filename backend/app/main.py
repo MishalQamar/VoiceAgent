@@ -9,9 +9,11 @@ from starlette.websockets import (
 )
 
 from app.config import get_settings
+from app.voice.langchain_llm import LangChainLLM
 from app.voice.openai_realtime_asr import (
     OpenAIRealtimeASR,
 )
+from app.voice.openai_tts import OpenAITTS
 from app.voice.session import VoiceSession
 
 
@@ -59,9 +61,19 @@ async def voice_websocket(
         settings=settings,
     )
 
+    llm = LangChainLLM(
+        settings=settings,
+    )
+
+    tts = OpenAITTS(
+        settings=settings,
+    )
+
     session = VoiceSession(
         browser_socket=websocket,
         asr=asr,
+        llm=llm,
+        tts=tts,
         settings=settings,
     )
 

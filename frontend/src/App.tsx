@@ -1,58 +1,51 @@
 import { useEffect, useRef, useState } from 'react';
+
 import './App.css';
 
-type BackendStatus = 'checking' | 'online' | 'offline';
+const VOICE_WEBSOCKET_URL =
+  import.meta.env.VITE_VOICE_WEBSOCKET_URL ??
+  'ws://localhost:8000/ws/voice';
 
-type SocketStatus = 'disconnected' | 'connecting' | 'connected';
+const OUTPUT_SAMPLE_RATE = 24_000;
+const CHUNK_DURATION_MS = 20;
 
-type MicrophoneStatus = 'off' | 'starting' | 'active';
+type ConnectionStatus =
+  | 'disconnected'
+  | 'connecting'
+  | 'connected'
+  | 'error';
 
-type VoiceActivityState =
-  | 'idle'
-  | 'listening'
-  | 'speaking'
-  | 'transcribing';
+type VoiceActivity = 'idle' | 'speaking' | 'processing';
 
-type ServerMessage =
-  | { type: 'session.ready' }
-  | { type: 'client.hello.received' }
-  | { type: 'audio.started' }
-  | { type: 'audio.received' }
-  | { type: 'audio.stopped' }
-  | { type: 'protocol.error'; message?: string }
-  | { type: 'protocol.warning'; message?: string }
-  | { type: 'session.error'; message?: string }
-  | {
-      type: 'vad.speech_started';
-      itemId?: string;
-      audioStartMs?: number;
-      sessionElapsedMs: number;
-    }
-  | {
-      type: 'vad.speech_stopped';
-      itemId?: string;
-      audioEndMs?: number;
-      sessionElapsedMs: number;
-    }
-  | {
-      type: 'transcript.delta';
-      itemId?: string;
-      delta: string;
-      isFirstDelta: boolean;
-      sessionElapsedMs: number;
-    }
-  | {
-      type: 'transcript.completed';
-      itemId?: string;
-      transcript: string;
-      sessionElapsedMs: number;
-    }
-  | {
-      type: 'asr.error';
-      message?: string;
-    };
+type AgentStatus = 'idle' | 'thinking' | 'responding' | 'error';
 
-type AudioChunkMessage = {
+type MicrophoneSettings = {
+  inputSampleRate: number;
+  outputSampleRate: number;
+  channels: number;
+  echoCancellation: boolean;
+  noiseSuppression: boolean;
+  autoGainControl: boolean;
+};
+
+type TranscriptMessage = {
+  itemId: string | null;
+  text: string;
+};
+
+type AgentMessage = {
+  turnId: string | null;
+  text: string;
+};
+
+type ASRInformation = {
+  provider: string;
+  model: string;
+  sampleRate: number;
+  connectionTimeMs: number;
+};
+
+type AudioWorkletChunkMessage = {
   type: 'audio-chunk';
   audioBuffer: ArrayBuffer;
   inputSampleRate: number;
@@ -60,342 +53,358 @@ type AudioChunkMessage = {
   sampleCount: number;
 };
 
-const API_URL = (
-  import.meta.env.VITE_API_URL ?? 'http://localhost:8000'
-).replace(/\/$/, '');
+type ServerMessage =
+  | {
+      type: 'session.ready';
+      asr: ASRInformation;
+    }
+  | {
+      type: 'audio.started';
+      sessionElapsedMs?: number;
+    }
+  | {
+      type: 'audio.stopped';
+      sessionElapsedMs?: number;
+    }
+  | {
+      type: 'vad.speech_started';
+      itemId: string | null;
+      audioStartMs: number;
+      sessionElapsedMs: number;
+    }
+  | {
+      type: 'vad.speech_stopped';
+      itemId: string | null;
+      audioEndMs: number;
+      sessionElapsedMs: number;
+    }
+  | {
+      type: 'transcript.delta';
+      itemId: string | null;
+      delta: string;
+      isFirstDelta: boolean;
+      sessionElapsedMs: number;
+    }
+  | {
+      type: 'transcript.completed';
+      itemId: string | null;
+      transcript: string;
+      sessionElapsedMs: number;
+    }
+  | {
+      type: 'asr.error';
+      message: string;
+    }
+  | {
+      type: 'llm.started';
+      turnId: string | null;
+      sessionElapsedMs: number;
+    }
+  | {
+      type: 'llm.delta';
+      turnId: string | null;
+      delta: string;
+      sessionElapsedMs: number;
+    }
+  | {
+      type: 'llm.completed';
+      turnId: string | null;
+      text: string;
+      sessionElapsedMs: number;
+    }
+  | {
+      type: 'llm.error';
+      turnId: string | null;
+      message: string;
+      sessionElapsedMs: number;
+    }
+  | {
+      type: 'session.error';
+      message: string;
+    };
 
-const WEBSOCKET_URL = API_URL.replace(/^http/, 'ws');
-
-/*
- * Approximately two seconds of 24 kHz PCM16 audio.
- *
- * 48,000 bytes per second × 2 seconds
- * = 96,000 bytes.
- */
-const MAX_WEBSOCKET_BUFFER_BYTES = 96_000;
-
-function displayBoolean(value: boolean | string | undefined) {
-  if (value === undefined) {
-    return 'unknown';
+function formatBytes(bytes: number): string {
+  if (bytes < 1_024) {
+    return `${bytes} bytes`;
   }
 
-  if (typeof value === 'boolean') {
-    return value ? 'true' : 'false';
+  if (bytes < 1_024 * 1_024) {
+    return `${(bytes / 1_024).toFixed(2)} KB`;
   }
 
-  return value;
+  return `${(bytes / (1_024 * 1_024)).toFixed(2)} MB`;
 }
 
 function App() {
-  const [backendStatus, setBackendStatus] =
-    useState<BackendStatus>('checking');
+  const [connectionStatus, setConnectionStatus] =
+    useState<ConnectionStatus>('disconnected');
 
-  const [socketStatus, setSocketStatus] =
-    useState<SocketStatus>('disconnected');
-
-  const [lastServerMessage, setLastServerMessage] = useState(
-    'No message received yet',
-  );
-
-  const [error, setError] = useState<string | null>(null);
-
-  const [microphoneStatus, setMicrophoneStatus] =
-    useState<MicrophoneStatus>('off');
-
-  const [microphoneError, setMicrophoneError] = useState<
-    string | null
-  >(null);
+  const [isCapturing, setIsCapturing] = useState(false);
 
   const [microphoneSettings, setMicrophoneSettings] =
-    useState<MediaTrackSettings | null>(null);
+    useState<MicrophoneSettings | null>(null);
 
-  const [microphoneLevel, setMicrophoneLevel] = useState(0);
-
-  const [audioProcessingSampleRate, setAudioProcessingSampleRate] =
-    useState<number | null>(null);
-
-  const [asrSampleRate, setAsrSampleRate] = useState<number | null>(
-    null,
-  );
-
-  const [samplesPerChunk, setSamplesPerChunk] = useState<
-    number | null
-  >(null);
-
-  const [audioChunkCount, setAudioChunkCount] = useState(0);
-
-  const [audioBytesCaptured, setAudioBytesCaptured] = useState(0);
+  const [audioChunksCreated, setAudioChunksCreated] = useState(0);
 
   const [audioChunksSent, setAudioChunksSent] = useState(0);
 
   const [audioBytesSent, setAudioBytesSent] = useState(0);
 
-  const [droppedAudioChunks, setDroppedAudioChunks] = useState(0);
+  const [lastChunkSamples, setLastChunkSamples] = useState(0);
 
   const [voiceActivity, setVoiceActivity] =
-    useState<VoiceActivityState>('idle');
+    useState<VoiceActivity>('idle');
 
   const [partialTranscript, setPartialTranscript] = useState('');
 
-  const [completedTranscripts, setCompletedTranscripts] = useState<
-    string[]
-  >([]);
+  const [transcripts, setTranscripts] = useState<TranscriptMessage[]>(
+    [],
+  );
+
+  const [agentStatus, setAgentStatus] = useState<AgentStatus>('idle');
+
+  const [agentPartial, setAgentPartial] = useState('');
+
+  const [agentMessages, setAgentMessages] = useState<AgentMessage[]>(
+    [],
+  );
+
+  const [agentError, setAgentError] = useState('');
+
+  const [applicationError, setApplicationError] = useState('');
+
+  const [asrInformation, setAsrInformation] =
+    useState<ASRInformation | null>(null);
 
   const socketRef = useRef<WebSocket | null>(null);
 
-  const microphoneStreamRef = useRef<MediaStream | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
 
   const audioContextRef = useRef<AudioContext | null>(null);
 
-  const microphoneSourceRef =
-    useRef<MediaStreamAudioSourceNode | null>(null);
-
-  const analyserRef = useRef<AnalyserNode | null>(null);
+  const sourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(
+    null,
+  );
 
   const workletNodeRef = useRef<AudioWorkletNode | null>(null);
 
   const silentGainNodeRef = useRef<GainNode | null>(null);
 
-  const animationFrameRef = useRef<number | null>(null);
+  function releaseAudioResources(): void {
+    if (workletNodeRef.current) {
+      workletNodeRef.current.port.onmessage = null;
+      workletNodeRef.current.disconnect();
+      workletNodeRef.current = null;
+    }
 
-  async function checkBackend() {
-    setBackendStatus('checking');
+    if (sourceNodeRef.current) {
+      sourceNodeRef.current.disconnect();
+      sourceNodeRef.current = null;
+    }
 
-    try {
-      const response = await fetch(`${API_URL}/health`);
+    if (silentGainNodeRef.current) {
+      silentGainNodeRef.current.disconnect();
+      silentGainNodeRef.current = null;
+    }
 
-      if (!response.ok) {
-        throw new Error('Backend health check failed');
+    if (mediaStreamRef.current) {
+      for (const track of mediaStreamRef.current.getTracks()) {
+        track.stop();
       }
 
-      setBackendStatus('online');
-    } catch (error) {
-      console.error('Backend error:', error);
-      setBackendStatus('offline');
+      mediaStreamRef.current = null;
     }
+
+    const audioContext = audioContextRef.current;
+
+    if (audioContext && audioContext.state !== 'closed') {
+      void audioContext.close();
+    }
+
+    audioContextRef.current = null;
+
+    setIsCapturing(false);
+    setVoiceActivity('idle');
   }
 
-  function connectWebSocket() {
-    if (
-      socketRef.current?.readyState === WebSocket.OPEN ||
-      socketRef.current?.readyState === WebSocket.CONNECTING
-    ) {
-      return;
-    }
+  function handleServerMessage(message: ServerMessage): void {
+    switch (message.type) {
+      case 'session.ready':
+        setAsrInformation(message.asr);
+        setApplicationError('');
+        break;
 
-    setSocketStatus('connecting');
-    setLastServerMessage('Waiting for the server...');
-    setError(null);
+      case 'audio.started':
+        setIsCapturing(true);
+        break;
 
-    const socket = new WebSocket(`${WEBSOCKET_URL}/ws/voice`);
+      case 'audio.stopped':
+        setIsCapturing(false);
+        setVoiceActivity('idle');
+        break;
 
-    socket.binaryType = 'arraybuffer';
-    socketRef.current = socket;
+      case 'vad.speech_started':
+        setVoiceActivity('speaking');
+        setPartialTranscript('');
+        break;
 
-    socket.onopen = () => {
-      setSocketStatus('connected');
+      case 'vad.speech_stopped':
+        setVoiceActivity('processing');
+        break;
 
-      setLastServerMessage(
-        'WebSocket connected. You can start the microphone.',
-      );
-    };
-
-    socket.onmessage = (event) => {
-      if (typeof event.data !== 'string') {
-        setLastServerMessage(
-          'Received a binary message from FastAPI.',
+      case 'transcript.delta':
+        setPartialTranscript(
+          (currentText) => currentText + message.delta,
         );
+        break;
 
-        return;
-      }
+      case 'transcript.completed': {
+        const completedTranscript = message.transcript.trim();
 
-      try {
-        const parsedMessage = JSON.parse(event.data) as ServerMessage;
+        setPartialTranscript('');
+        setVoiceActivity('idle');
 
-        setLastServerMessage(JSON.stringify(parsedMessage, null, 2));
-
-        switch (parsedMessage.type) {
-          case 'audio.started': {
-            setVoiceActivity('listening');
-            break;
-          }
-
-          case 'vad.speech_started': {
-            setVoiceActivity('speaking');
-            setPartialTranscript('');
-            break;
-          }
-
-          case 'vad.speech_stopped': {
-            setVoiceActivity('transcribing');
-            break;
-          }
-
-          case 'transcript.delta': {
-            setPartialTranscript((currentText) => {
-              return currentText + parsedMessage.delta;
-            });
-            break;
-          }
-
-          case 'transcript.completed': {
-            const finalText = parsedMessage.transcript.trim();
-
-            if (finalText) {
-              setCompletedTranscripts((currentTurns) => {
-                return [...currentTurns, finalText];
-              });
-            }
-
-            setPartialTranscript('');
-            setVoiceActivity('listening');
-            break;
-          }
-
-          case 'audio.stopped': {
-            setVoiceActivity('idle');
-            setPartialTranscript('');
-            break;
-          }
-
-          case 'asr.error': {
-            setVoiceActivity('idle');
-            setError(parsedMessage.message ?? 'ASR failed');
-            break;
-          }
-
-          case 'session.error':
-          case 'protocol.error': {
-            setError(
-              parsedMessage.message ?? 'Voice session failed',
-            );
-            break;
-          }
-
-          case 'session.ready':
-          case 'client.hello.received':
-          case 'audio.received':
-          case 'protocol.warning': {
-            break;
-          }
+        if (completedTranscript) {
+          setTranscripts((currentTranscripts) => [
+            ...currentTranscripts,
+            {
+              itemId: message.itemId,
+              text: completedTranscript,
+            },
+          ]);
         }
-      } catch {
-        setLastServerMessage(event.data);
+
+        break;
       }
-    };
 
-    socket.onerror = (event) => {
-      console.error('WebSocket error:', event);
+      case 'asr.error':
+        setApplicationError(message.message);
+        setVoiceActivity('idle');
+        break;
 
-      setLastServerMessage('WebSocket connection error');
-      setError('WebSocket connection error');
-    };
+      case 'llm.started':
+        setAgentStatus('thinking');
+        setAgentPartial('');
+        setAgentError('');
+        break;
 
-    socket.onclose = () => {
-      setSocketStatus('disconnected');
-      socketRef.current = null;
-      setVoiceActivity('idle');
-      setPartialTranscript('');
+      case 'llm.delta':
+        setAgentStatus('responding');
 
-      /*
-       * A voice session cannot continue without
-       * its backend connection.
-       */
-      if (microphoneStreamRef.current) {
-        void stopMicrophone();
-      }
-    };
+        setAgentPartial((currentText) => currentText + message.delta);
+
+        break;
+
+      case 'llm.completed':
+        setAgentStatus('idle');
+        setAgentPartial('');
+
+        setAgentMessages((currentMessages) => [
+          ...currentMessages,
+          {
+            turnId: message.turnId,
+            text: message.text,
+          },
+        ]);
+
+        break;
+
+      case 'llm.error':
+        setAgentStatus('error');
+        setAgentPartial('');
+        setAgentError(message.message);
+        break;
+
+      case 'session.error':
+        setApplicationError(message.message);
+        break;
+    }
   }
 
-  function disconnectWebSocket() {
-    const socket = socketRef.current;
+  function connectWebSocket(): Promise<WebSocket> {
+    const existingSocket = socketRef.current;
 
-    if (!socket) {
-      return;
+    if (existingSocket?.readyState === WebSocket.OPEN) {
+      return Promise.resolve(existingSocket);
     }
 
-    socket.close();
-  }
-
-  function sendTestMessage() {
-    const socket = socketRef.current;
-
-    if (!socket || socket.readyState !== WebSocket.OPEN) {
-      setLastServerMessage('Connect the WebSocket first.');
-
-      return;
+    if (existingSocket?.readyState === WebSocket.CONNECTING) {
+      return Promise.reject(
+        new Error('The voice WebSocket is already connecting.'),
+      );
     }
 
-    socket.send(
-      JSON.stringify({
-        type: 'client.hello',
-        message: 'Hello from the React frontend',
-      }),
+    setConnectionStatus('connecting');
+
+    return new Promise(
+      (
+        resolve: (socket: WebSocket) => void,
+        reject: (error: Error) => void,
+      ) => {
+        const socket = new WebSocket(VOICE_WEBSOCKET_URL);
+
+        socket.binaryType = 'arraybuffer';
+        socketRef.current = socket;
+
+        socket.onopen = () => {
+          setConnectionStatus('connected');
+          setApplicationError('');
+          resolve(socket);
+        };
+
+        socket.onmessage = (event: MessageEvent) => {
+          if (typeof event.data !== 'string') {
+            return;
+          }
+
+          try {
+            const message = JSON.parse(event.data) as ServerMessage;
+
+            handleServerMessage(message);
+          } catch (error) {
+            console.error('Could not parse server message:', error);
+          }
+        };
+
+        socket.onerror = () => {
+          const error = new Error(
+            'Could not connect to the voice server.',
+          );
+
+          setConnectionStatus('error');
+          setApplicationError(error.message);
+          reject(error);
+        };
+
+        socket.onclose = () => {
+          if (socketRef.current === socket) {
+            socketRef.current = null;
+          }
+
+          setConnectionStatus('disconnected');
+          releaseAudioResources();
+        };
+      },
     );
   }
 
-  function startVolumeMeter(analyser: AnalyserNode) {
-    const samples = new Float32Array(analyser.fftSize);
-
-    function measureVolume() {
-      analyser.getFloatTimeDomainData(samples);
-
-      let squaredTotal = 0;
-
-      for (let index = 0; index < samples.length; index += 1) {
-        const sample = samples[index];
-
-        squaredTotal += sample * sample;
-      }
-
-      const meanSquare = squaredTotal / samples.length;
-
-      const rms = Math.sqrt(meanSquare);
-
-      const visualLevel = Math.min(100, Math.round(rms * 400));
-
-      setMicrophoneLevel(visualLevel);
-
-      animationFrameRef.current =
-        requestAnimationFrame(measureVolume);
-    }
-
-    measureVolume();
-  }
-
-  async function startMicrophone() {
-    if (microphoneStatus !== 'off') {
+  async function startMicrophone(): Promise<void> {
+    if (isCapturing) {
       return;
     }
-
-    const socket = socketRef.current;
-
-    /*
-     * For our real voice pipeline, the backend
-     * must be connected before audio capture starts.
-     */
-    if (!socket || socket.readyState !== WebSocket.OPEN) {
-      setMicrophoneError('Connect the Voice WebSocket first.');
-
-      return;
-    }
-
-    setMicrophoneStatus('starting');
-    setMicrophoneError(null);
-
-    setAudioChunkCount(0);
-    setAudioBytesCaptured(0);
-    setAudioChunksSent(0);
-    setAudioBytesSent(0);
-    setDroppedAudioChunks(0);
-    setAsrSampleRate(null);
-    setSamplesPerChunk(null);
-
-    let stream: MediaStream | null = null;
-    let audioContext: AudioContext | null = null;
 
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
+      setApplicationError('');
+      setAgentError('');
+
+      setAudioChunksCreated(0);
+      setAudioChunksSent(0);
+      setAudioBytesSent(0);
+      setLastChunkSamples(0);
+
+      const socket = await connectWebSocket();
+
+      const mediaStream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
           echoCancellation: true,
@@ -404,399 +413,199 @@ function App() {
         },
       });
 
-      const microphoneTrack = stream.getAudioTracks()[0];
+      mediaStreamRef.current = mediaStream;
 
-      if (!microphoneTrack) {
-        throw new Error(
-          'The browser did not provide an audio track.',
-        );
+      const audioContext = new AudioContext({
+        latencyHint: 'interactive',
+      });
+
+      audioContextRef.current = audioContext;
+
+      if (audioContext.state === 'suspended') {
+        await audioContext.resume();
       }
 
-      setMicrophoneSettings(microphoneTrack.getSettings());
-
-      /*
-       * The browser chooses its audio-processing
-       * sample rate, commonly 44.1 or 48 kHz.
-       */
-      audioContext = new AudioContext();
-
-      await audioContext.resume();
-
-      setAudioProcessingSampleRate(audioContext.sampleRate);
-
       await audioContext.audioWorklet.addModule(
-        '/audio-capture-worklet.js?v=2',
+        '/audio-capture-worklet.js',
       );
 
-      const microphoneSource =
-        audioContext.createMediaStreamSource(stream);
+      const audioTrack = mediaStream.getAudioTracks()[0];
 
-      const analyser = audioContext.createAnalyser();
+      const trackSettings = audioTrack.getSettings();
 
-      analyser.fftSize = 2048;
-      analyser.smoothingTimeConstant = 0.8;
+      setMicrophoneSettings({
+        inputSampleRate: audioContext.sampleRate,
+        outputSampleRate: OUTPUT_SAMPLE_RATE,
+        channels: trackSettings.channelCount ?? 1,
+        echoCancellation:
+          typeof trackSettings.echoCancellation === 'boolean'
+            ? trackSettings.echoCancellation
+            : true,
+        noiseSuppression:
+          typeof trackSettings.noiseSuppression === 'boolean'
+            ? trackSettings.noiseSuppression
+            : true,
+        autoGainControl:
+          typeof trackSettings.autoGainControl === 'boolean'
+            ? trackSettings.autoGainControl
+            : true,
+      });
+
+      const sourceNode =
+        audioContext.createMediaStreamSource(mediaStream);
+
+      sourceNodeRef.current = sourceNode;
 
       const workletNode = new AudioWorkletNode(
         audioContext,
         'audio-capture-processor',
       );
 
-      /*
-       * The worklet must remain connected to the
-       * audio graph, but we don't want to hear our
-       * microphone through the speakers.
-       */
-      const silentGainNode = audioContext.createGain();
+      workletNodeRef.current = workletNode;
 
-      silentGainNode.gain.value = 0;
+      workletNode.port.onmessage = (
+        event: MessageEvent<AudioWorkletChunkMessage>,
+      ) => {
+        const workletMessage = event.data;
 
-      workletNode.port.onmessage = (event) => {
-        const message = event.data as AudioChunkMessage;
-
-        if (message.type !== 'audio-chunk') {
+        if (workletMessage.type !== 'audio-chunk') {
           return;
         }
 
-        setAudioChunkCount((current) => current + 1);
+        setAudioChunksCreated((currentCount) => currentCount + 1);
 
-        setAudioBytesCaptured(
-          (current) => current + message.audioBuffer.byteLength,
-        );
-
-        setAsrSampleRate(message.outputSampleRate);
-
-        setSamplesPerChunk(message.sampleCount);
+        setLastChunkSamples(workletMessage.sampleCount);
 
         const activeSocket = socketRef.current;
 
-        /*
-         * Audio can only be sent while the
-         * WebSocket is still open.
-         */
-        if (
-          !activeSocket ||
-          activeSocket.readyState !== WebSocket.OPEN
-        ) {
+        if (activeSocket?.readyState !== WebSocket.OPEN) {
           return;
         }
 
-        /*
-         * Avoid building an endlessly delayed
-         * audio queue during network trouble.
-         */
-        if (
-          activeSocket.bufferedAmount > MAX_WEBSOCKET_BUFFER_BYTES
-        ) {
-          setDroppedAudioChunks((current) => current + 1);
+        const audioBuffer = workletMessage.audioBuffer;
 
-          return;
-        }
+        const byteLength = audioBuffer.byteLength;
 
-        try {
-          /*
-           * ArrayBuffer makes this a binary
-           * WebSocket message.
-           */
-          activeSocket.send(message.audioBuffer);
+        activeSocket.send(audioBuffer);
 
-          setAudioChunksSent((current) => current + 1);
+        setAudioChunksSent((currentCount) => currentCount + 1);
 
-          setAudioBytesSent(
-            (current) => current + message.audioBuffer.byteLength,
-          );
-        } catch (error) {
-          console.error('Could not send audio chunk:', error);
-
-          setDroppedAudioChunks((current) => current + 1);
-        }
+        setAudioBytesSent(
+          (currentBytes) => currentBytes + byteLength,
+        );
       };
 
-      microphoneStreamRef.current = stream;
-      audioContextRef.current = audioContext;
-      microphoneSourceRef.current = microphoneSource;
-      analyserRef.current = analyser;
-      workletNodeRef.current = workletNode;
+      const silentGainNode = audioContext.createGain();
+
+      silentGainNode.gain.value = 0;
       silentGainNodeRef.current = silentGainNode;
 
-      /*
-       * First tell FastAPI how to interpret the
-       * binary messages that will follow.
-       */
       socket.send(
         JSON.stringify({
           type: 'audio.start',
           audioFormat: {
             encoding: 'pcm_s16le',
-            sampleRate: 24000,
+            sampleRate: OUTPUT_SAMPLE_RATE,
             channels: 1,
-            chunkDurationMilliseconds: 20,
+            chunkDurationMilliseconds: CHUNK_DURATION_MS,
           },
         }),
       );
 
-      microphoneSource.connect(analyser);
-      microphoneSource.connect(workletNode);
-
+      sourceNode.connect(workletNode);
       workletNode.connect(silentGainNode);
       silentGainNode.connect(audioContext.destination);
 
-      startVolumeMeter(analyser);
-
-      setMicrophoneStatus('active');
+      setIsCapturing(true);
     } catch (error) {
-      console.error('Could not start microphone:', error);
+      releaseAudioResources();
 
-      stream?.getTracks().forEach((track) => {
-        track.stop();
-      });
-
-      if (audioContext && audioContext.state !== 'closed') {
-        await audioContext.close();
-      }
-
-      /*
-       * If audio.start was already sent but setup
-       * later failed, tell FastAPI to end the stream.
-       */
-      if (socket.readyState === WebSocket.OPEN) {
-        socket.send(
-          JSON.stringify({
-            type: 'audio.stop',
-          }),
-        );
-      }
-
-      setMicrophoneStatus('off');
-
-      setMicrophoneError(
+      const message =
         error instanceof Error
           ? error.message
-          : 'Could not access the microphone.',
-      );
+          : 'Could not start the microphone.';
+
+      setApplicationError(message);
     }
   }
 
-  async function stopMicrophone() {
-    const hadActiveMicrophone = microphoneStreamRef.current !== null;
+  function stopMicrophone(): void {
+    const socket = socketRef.current;
 
-    /*
-     * Send this before destroying the microphone
-     * and before closing the WebSocket.
-     */
-    if (hadActiveMicrophone) {
-      const socket = socketRef.current;
-
-      if (socket?.readyState === WebSocket.OPEN) {
-        socket.send(
-          JSON.stringify({
-            type: 'audio.stop',
-          }),
-        );
-      }
+    if (socket?.readyState === WebSocket.OPEN) {
+      socket.send(
+        JSON.stringify({
+          type: 'audio.stop',
+        }),
+      );
     }
 
-    if (animationFrameRef.current !== null) {
-      cancelAnimationFrame(animationFrameRef.current);
+    releaseAudioResources();
+  }
 
-      animationFrameRef.current = null;
-    }
+  function endSession(): void {
+    stopMicrophone();
 
-    if (workletNodeRef.current) {
-      workletNodeRef.current.port.onmessage = null;
-
-      workletNodeRef.current.disconnect();
-      workletNodeRef.current = null;
-    }
-
-    if (silentGainNodeRef.current) {
-      silentGainNodeRef.current.disconnect();
-      silentGainNodeRef.current = null;
-    }
-
-    if (analyserRef.current) {
-      analyserRef.current.disconnect();
-      analyserRef.current = null;
-    }
-
-    if (microphoneSourceRef.current) {
-      microphoneSourceRef.current.disconnect();
-      microphoneSourceRef.current = null;
-    }
-
-    if (microphoneStreamRef.current) {
-      microphoneStreamRef.current.getTracks().forEach((track) => {
-        track.stop();
-      });
-
-      microphoneStreamRef.current = null;
-    }
+    const socket = socketRef.current;
 
     if (
-      audioContextRef.current &&
-      audioContextRef.current.state !== 'closed'
+      socket &&
+      (socket.readyState === WebSocket.OPEN ||
+        socket.readyState === WebSocket.CONNECTING)
     ) {
-      await audioContextRef.current.close();
+      socket.close(1000, 'Voice session ended');
     }
 
-    audioContextRef.current = null;
-
-    setMicrophoneStatus('off');
-    setMicrophoneLevel(0);
+    socketRef.current = null;
+    setConnectionStatus('disconnected');
   }
 
   useEffect(() => {
-    const backendCheckTimeoutId = window.setTimeout(() => {
-      void checkBackend();
-    }, 0);
-
     return () => {
-      window.clearTimeout(backendCheckTimeoutId);
+      if (workletNodeRef.current) {
+        workletNodeRef.current.port.onmessage = null;
 
-      if (animationFrameRef.current !== null) {
-        cancelAnimationFrame(animationFrameRef.current);
+        workletNodeRef.current.disconnect();
       }
 
-      /*
-       * Remove socket handlers before closing so
-       * unmounting does not trigger state updates.
-       */
-      if (socketRef.current) {
-        socketRef.current.onopen = null;
-        socketRef.current.onmessage = null;
-        socketRef.current.onerror = null;
-        socketRef.current.onclose = null;
-        socketRef.current.close();
-      }
-
-      workletNodeRef.current?.disconnect();
+      sourceNodeRef.current?.disconnect();
       silentGainNodeRef.current?.disconnect();
-      analyserRef.current?.disconnect();
-      microphoneSourceRef.current?.disconnect();
 
-      microphoneStreamRef.current?.getTracks().forEach((track) => {
+      for (const track of mediaStreamRef.current?.getTracks() ?? []) {
         track.stop();
-      });
-
-      if (
-        audioContextRef.current &&
-        audioContextRef.current.state !== 'closed'
-      ) {
-        void audioContextRef.current.close();
       }
+
+      const audioContext = audioContextRef.current;
+
+      if (audioContext && audioContext.state !== 'closed') {
+        void audioContext.close();
+      }
+
+      socketRef.current?.close();
     };
   }, []);
-
-  const bytesPerChunk =
-    samplesPerChunk !== null ? samplesPerChunk * 2 : null;
 
   return (
     <main className="app">
       <h1>Voice Agent</h1>
 
-      <section className="card">
-        <h2>Backend</h2>
+      <section className="panel">
+        <h2>Session</h2>
 
-        <p>
-          API URL: <code>{API_URL}</code>
-        </p>
+        <p>WebSocket: {connectionStatus}</p>
 
-        <p>
-          Status: <strong>{backendStatus}</strong>
-        </p>
+        <p>Microphone: {isCapturing ? 'capturing' : 'stopped'}</p>
 
-        <button type="button" onClick={() => void checkBackend()}>
-          Check backend
-        </button>
-      </section>
+        <p>User activity: {voiceActivity}</p>
 
-      <section className="card">
-        <h2>Voice WebSocket</h2>
-
-        <p>
-          Status: <strong>{socketStatus}</strong>
-        </p>
+        <p>Agent: {agentStatus}</p>
 
         <div className="button-row">
           <button
             type="button"
-            onClick={connectWebSocket}
+            onClick={startMicrophone}
             disabled={
-              socketStatus === 'connected' ||
-              socketStatus === 'connecting'
-            }
-          >
-            Connect
-          </button>
-
-          <button
-            type="button"
-            onClick={disconnectWebSocket}
-            disabled={socketStatus === 'disconnected'}
-          >
-            Disconnect
-          </button>
-
-          <button
-            type="button"
-            onClick={sendTestMessage}
-            disabled={socketStatus !== 'connected'}
-          >
-            Send test message
-          </button>
-        </div>
-
-        <h3>Last server message</h3>
-
-        <pre>{lastServerMessage}</pre>
-
-        {error && <p className="error">Voice error: {error}</p>}
-      </section>
-
-      <section className="card">
-        <h2>Live transcription</h2>
-
-        <p>
-          Voice status: <strong>{voiceActivity}</strong>
-        </p>
-
-        {partialTranscript && (
-          <div>
-            <h3>Current partial transcript</h3>
-            <p>{partialTranscript}</p>
-          </div>
-        )}
-
-        <div>
-          <h3>Completed turns</h3>
-
-          {completedTranscripts.length === 0 ? (
-            <p>No completed speech turns yet.</p>
-          ) : (
-            <ol>
-              {completedTranscripts.map((transcript, index) => (
-                <li key={`${index}-${transcript}`}>{transcript}</li>
-              ))}
-            </ol>
-          )}
-        </div>
-      </section>
-
-      <section className="card">
-        <h2>Microphone</h2>
-
-        <p>
-          Status: <strong>{microphoneStatus}</strong>
-        </p>
-
-        <p>Connect the WebSocket before starting the microphone.</p>
-
-        <div className="button-row">
-          <button
-            type="button"
-            onClick={() => void startMicrophone()}
-            disabled={
-              microphoneStatus !== 'off' ||
-              socketStatus !== 'connected'
+              isCapturing || connectionStatus === 'connecting'
             }
           >
             Start microphone
@@ -804,90 +613,141 @@ function App() {
 
           <button
             type="button"
-            onClick={() => void stopMicrophone()}
-            disabled={microphoneStatus === 'off'}
+            onClick={stopMicrophone}
+            disabled={!isCapturing}
           >
             Stop microphone
           </button>
-        </div>
 
-        {microphoneError && (
-          <p className="error">Microphone error: {microphoneError}</p>
+          <button
+            type="button"
+            onClick={endSession}
+            disabled={
+              connectionStatus === 'disconnected' && !isCapturing
+            }
+          >
+            End session
+          </button>
+        </div>
+      </section>
+
+      {applicationError && (
+        <section className="panel error">
+          <h2>Application error</h2>
+          <p>{applicationError}</p>
+        </section>
+      )}
+
+      <section className="panel">
+        <h2>You</h2>
+
+        {transcripts.length === 0 && !partialTranscript && (
+          <p>No transcript yet.</p>
         )}
 
-        <h3>Microphone level</h3>
+        {transcripts.map((transcript, index) => (
+          <p key={transcript.itemId ?? `transcript-${index}`}>
+            {transcript.text}
+          </p>
+        ))}
 
-        <progress value={microphoneLevel} max={100} />
-
-        <p>{microphoneLevel}%</p>
+        {partialTranscript && (
+          <p>
+            <strong>Listening: </strong>
+            {partialTranscript}
+          </p>
+        )}
       </section>
 
-      <section className="card">
+      <section className="panel">
+        <h2>Agent</h2>
+
+        {agentMessages.length === 0 &&
+          !agentPartial &&
+          agentStatus === 'idle' && <p>No agent response yet.</p>}
+
+        {agentMessages.map((message, index) => (
+          <p key={message.turnId ?? `agent-message-${index}`}>
+            {message.text}
+          </p>
+        ))}
+
+        {agentStatus === 'thinking' && <p>Agent is thinking...</p>}
+
+        {agentPartial && (
+          <p>
+            {agentPartial}
+            <span> ▍</span>
+          </p>
+        )}
+
+        {agentError && <p className="error">{agentError}</p>}
+      </section>
+
+      <section className="panel">
+        <h2>Audio sent to FastAPI</h2>
+
+        <p>Chunks created: {audioChunksCreated}</p>
+
+        <p>Chunks sent: {audioChunksSent}</p>
+
+        <p>Bytes sent: {formatBytes(audioBytesSent)}</p>
+
+        <p>Samples in latest chunk: {lastChunkSamples || 0}</p>
+
+        <p>Chunk duration: {CHUNK_DURATION_MS} ms</p>
+      </section>
+
+      <section className="panel">
         <h2>Microphone settings</h2>
 
-        <pre>
-          {`Audio processing sample rate: ${
-            audioProcessingSampleRate
-              ? `${audioProcessingSampleRate} Hz`
-              : 'unknown'
-          }
-Channels: ${microphoneSettings?.channelCount ?? 'unknown'}
-Echo cancellation: ${displayBoolean(
-            microphoneSettings?.echoCancellation,
-          )}
-Noise suppression: ${displayBoolean(
-            microphoneSettings?.noiseSuppression,
-          )}
-Auto gain control: ${displayBoolean(
-            microphoneSettings?.autoGainControl,
-          )}`}
-        </pre>
+        {microphoneSettings ? (
+          <>
+            <p>
+              Browser input sample rate:{' '}
+              {microphoneSettings.inputSampleRate} Hz
+            </p>
+
+            <p>
+              Sent to FastAPI: {microphoneSettings.outputSampleRate}{' '}
+              Hz
+            </p>
+
+            <p>Channels: {microphoneSettings.channels}</p>
+
+            <p>
+              Echo cancellation:{' '}
+              {String(microphoneSettings.echoCancellation)}
+            </p>
+
+            <p>
+              Noise suppression:{' '}
+              {String(microphoneSettings.noiseSuppression)}
+            </p>
+
+            <p>
+              Auto gain control:{' '}
+              {String(microphoneSettings.autoGainControl)}
+            </p>
+          </>
+        ) : (
+          <p>Start the microphone to see its settings.</p>
+        )}
       </section>
 
-      <section className="card">
-        <h2>PCM audio capture</h2>
+      {asrInformation && (
+        <section className="panel">
+          <h2>ASR connection</h2>
 
-        <p>
-          Audio chunks created: <strong>{audioChunkCount}</strong>
-        </p>
+          <p>Provider: {asrInformation.provider}</p>
 
-        <p>
-          Audio bytes captured: <strong>{audioBytesCaptured}</strong>
-        </p>
+          <p>Model: {asrInformation.model}</p>
 
-        <p>
-          Audio chunks sent to FastAPI:{' '}
-          <strong>{audioChunksSent}</strong>
-        </p>
+          <p>Expected sample rate: {asrInformation.sampleRate} Hz</p>
 
-        <p>
-          Audio bytes sent to FastAPI:{' '}
-          <strong>{audioBytesSent}</strong>
-        </p>
-
-        <p>
-          Audio chunks dropped: <strong>{droppedAudioChunks}</strong>
-        </p>
-
-        <p>
-          ASR output sample rate:{' '}
-          <strong>
-            {asrSampleRate
-              ? `${asrSampleRate} Hz`
-              : 'Waiting for audio'}
-          </strong>
-        </p>
-
-        <p>
-          Samples per 20 ms chunk:{' '}
-          <strong>{samplesPerChunk ?? 'Waiting for audio'}</strong>
-        </p>
-
-        <p>
-          Bytes per chunk:{' '}
-          <strong>{bytesPerChunk ?? 'Waiting for audio'}</strong>
-        </p>
-      </section>
+          <p>Connection time: {asrInformation.connectionTimeMs} ms</p>
+        </section>
+      )}
     </main>
   );
 }
