@@ -98,6 +98,9 @@ class OpenAIRealtimeASR(ASRProvider):
                                 .asr_sample_rate
                             ),
                         },
+                        "noise_reduction": {
+                            "type": "far_field",
+                        },
                         "transcription": {
                             "model": (
                                 self.settings

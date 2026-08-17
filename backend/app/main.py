@@ -1,15 +1,18 @@
+from contextlib import asynccontextmanager
 import logging
+from uuid import uuid4
 
 from fastapi import FastAPI, WebSocket
 from fastapi.middleware.cors import (
     CORSMiddleware,
 )
+from langchain.chat_models import init_chat_model
 from starlette.websockets import (
     WebSocketState,
 )
 
+from app.agent.graph import VoiceAgentGraph
 from app.config import get_settings
-from app.voice.langchain_llm import LangChainLLM
 from app.voice.openai_realtime_asr import (
     OpenAIRealtimeASR,
 )
@@ -22,8 +25,28 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings = get_settings()
+
+    chat_model = init_chat_model(
+        model=settings.llm_model,
+        model_provider="openai",
+        api_key=settings.openai_api_key,
+        temperature=0.2,
+        max_tokens=250,
+    )
+
+    app.state.voice_agent = VoiceAgentGraph(
+        model=chat_model,
+    )
+
+    yield
+
+
 app = FastAPI(
     title="Voice Agent API",
+    lifespan=lifespan,
 )
 
 
@@ -61,20 +84,19 @@ async def voice_websocket(
         settings=settings,
     )
 
-    llm = LangChainLLM(
-        settings=settings,
-    )
-
     tts = OpenAITTS(
         settings=settings,
     )
 
+    conversation_id = str(uuid4())
+
     session = VoiceSession(
         browser_socket=websocket,
         asr=asr,
-        llm=llm,
+        agent=websocket.app.state.voice_agent,
         tts=tts,
         settings=settings,
+        conversation_id=conversation_id,
     )
 
     try:
